@@ -1,0 +1,136 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# rag-service — standalone stack
+#
+# Pluggable storage backend selected via STORAGE_BACKEND env var (and
+# compose profiles to avoid starting an unused database container):
+#
+#   STORAGE_BACKEND=pgvector  + profile "pgvector"      → postgres + ollama + rag
+#   STORAGE_BACKEND=mongodb   + profile "mongodb-local" → mongodb-atlas-local + ollama + rag
+#   STORAGE_BACKEND=mongodb   + no profile              → ollama + rag (Atlas cloud via MONGODB_URI)
+#
+# Lifecycle (see Makefile for the make-target equivalents):
+#   make up-pg            # pgvector backend, local postgres
+#   make up-mongo-local   # mongodb backend, local mongodb-atlas-local
+#   make up-mongo-atlas   # mongodb backend, Atlas cloud (MONGODB_URI from .env)
+#   make pull-models      # one-time, ~6GB download (bge-m3 + llama3.1:8b)
+#   make migrate          # alembic upgrade head (pgvector backend only)
+#   make demo             # end-to-end demo
+#   make down             # stop (preserves volumes)
+#   make clean            # stop + delete volumes (DESTRUCTIVE)
+#
+# Independent of the platform's root compose.yaml. Zero shared state.
+# ─────────────────────────────────────────────────────────────────────────────
+
+networks:
+  rag:
+    driver: bridge
+
+volumes:
+  postgres-data:
+  ollama-data:
+  mongodb-data:
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: rag-postgres
+    profiles: [ "pgvector" ]
+    networks: [ rag ]
+    environment:
+      POSTGRES_USER: ${DB_USER:-rag}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-rag}
+      POSTGRES_DB: ${DB_NAME:-rag_db}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    ports:
+      - "${POSTGRES_HOST_PORT:-5433}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-rag} -d ${DB_NAME:-rag_db}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+
+  mongodb:
+    image: mongodb/mongodb-atlas-local:latest
+    container_name: rag-mongodb
+    profiles: [ "mongodb-local" ]
+    networks: [ rag ]
+    environment:
+      MONGODB_INITDB_ROOT_USERNAME: ${MONGODB_ROOT_USER:-rag}
+      MONGODB_INITDB_ROOT_PASSWORD: ${MONGODB_ROOT_PASSWORD:-rag}
+    volumes:
+      - mongodb-data:/data/db
+    ports:
+      - "${MONGODB_HOST_PORT:-27017}:27017"
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 15s
+
+  ollama:
+    image: ollama/ollama:latest
+    container_name: rag-ollama
+    networks: [ rag ]
+    restart: on-failure
+    volumes:
+      - ollama-data:/root/.ollama
+    ports:
+      - "${OLLAMA_HOST_PORT:-11434}:11434"
+
+  rag-service:
+    build: .
+    image: flabs/rag-service:0.0.1-SNAPSHOT
+    container_name: rag-service
+    networks: [ rag ]
+    restart: on-failure
+    # depends_on entries are only enforced when the named service is in
+    # the active compose profile. Listing both backends here is harmless;
+    # only the active one becomes a real dependency.
+    depends_on:
+      postgres:
+        condition: service_healthy
+        required: false
+      mongodb:
+        condition: service_healthy
+        required: false
+      ollama:
+        condition: service_started
+    ports:
+      - "${RAG_SERVICE_PORT:-8410}:8410"
+    environment:
+      # Storage backend selection
+      STORAGE_BACKEND: ${STORAGE_BACKEND:-pgvector}
+      # Postgres (used when STORAGE_BACKEND=pgvector)
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_NAME: ${DB_NAME:-rag_db}
+      DB_USER: ${DB_USER:-rag}
+      DB_PASSWORD: ${DB_PASSWORD:-rag}
+      # MongoDB (used when STORAGE_BACKEND=mongodb). MONGODB_URI may point
+      # at the local mongodb-atlas-local container, or at an Atlas cloud
+      # SRV URI — the code path is identical.
+      MONGODB_URI: ${MONGODB_URI:-}
+      MONGODB_DATABASE: ${MONGODB_DATABASE:-rag_db}
+      MONGODB_VECTOR_INDEX: ${MONGODB_VECTOR_INDEX:-chunks_vector_idx}
+      # Ollama
+      OLLAMA_HOST: ${OLLAMA_HOST:-http://ollama:11434}
+      # Embeddings
+      EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-ollama}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-bge-m3}
+      EMBEDDING_DIMENSIONS: ${EMBEDDING_DIMENSIONS:-1024}
+      EMBEDDING_BATCH_SIZE: ${EMBEDDING_BATCH_SIZE:-32}
+      # LLM (for /v1/ask)
+      LLM_PROVIDER: ${LLM_PROVIDER:-ollama}
+      LLM_MODEL: ${LLM_MODEL:-llama3.1:8b}
+      LLM_TEMPERATURE: ${LLM_TEMPERATURE:-0.2}
+      LLM_MAX_RESPONSE_TOKENS: ${LLM_MAX_RESPONSE_TOKENS:-512}
+      # Chunking
+      CHUNK_SIZE: ${CHUNK_SIZE:-800}
+      CHUNK_OVERLAP: ${CHUNK_OVERLAP:-100}
+      # Retrieval
+      DEFAULT_TOP_K: ${DEFAULT_TOP_K:-5}
+      DEFAULT_SIMILARITY_THRESHOLD: ${DEFAULT_SIMILARITY_THRESHOLD:-0.6}
+      MAX_CONTEXT_TOKENS: ${MAX_CONTEXT_TOKENS:-2000}

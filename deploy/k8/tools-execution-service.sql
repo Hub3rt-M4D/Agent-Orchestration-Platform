@@ -1,0 +1,6 @@
+-- Schema: tool_execution_db  (tools-execution-service)
+-- \c tool_execution_db
+--
+-- tools-execution-service no tiene entidades JPA: dispatcha llamadas a APIs
+-- externas (GitLab, Microsoft Graph) sin persistencia local. La DB existe
+-- como placeholder en la instancia productiva.

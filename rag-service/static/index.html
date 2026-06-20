@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>RAG Service · Banorte</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo-mark" aria-hidden="true"></div>
+      <div class="brand-text">
+        <div class="brand-name">RAG Service</div>
+        <div class="brand-subtitle">Standalone retrieval-augmented generation · on-premise</div>
+      </div>
+    </div>
+    <div class="status-pill" id="api-status" data-state="checking">
+      <span class="status-dot"></span>
+      <span class="status-text">Checking…</span>
+    </div>
+  </header>
+
+  <main class="layout">
+    <!-- ───────── Documents column ───────── -->
+    <section class="panel">
+      <div class="panel-header">
+        <h2>Documents</h2>
+        <button id="refresh-docs" class="btn-icon" title="Refresh">↻</button>
+      </div>
+
+      <form id="upload-form" class="upload-form">
+        <label class="file-input">
+          <input type="file" id="file-input" accept=".pdf,.txt,.md,application/pdf,text/plain" required>
+          <span id="file-name" class="file-input-label">Choose a PDF or text file…</span>
+        </label>
+        <button type="submit" class="btn btn-primary" id="upload-btn">Upload</button>
+      </form>
+      <div id="upload-error" class="error hidden"></div>
+
+      <ul id="doc-list" class="doc-list">
+        <li class="empty">No documents indexed yet.</li>
+      </ul>
+    </section>
+
+    <!-- ───────── Ask column ───────── -->
+    <section class="panel">
+      <div class="panel-header">
+        <h2>Ask</h2>
+      </div>
+
+      <form id="ask-form" class="ask-form">
+        <textarea
+          id="query-input"
+          placeholder="What would you like to know about the indexed documents? (Tip: Cmd/Ctrl+Enter to submit)"
+          rows="3"
+          required
+        ></textarea>
+
+        <div class="ask-controls">
+          <label class="control">
+            <span class="control-label">Threshold</span>
+            <input type="number" id="threshold" min="0" max="1" step="0.05" value="0.5">
+          </label>
+          <label class="control">
+            <span class="control-label">Top K</span>
+            <input type="number" id="top-k" min="1" max="20" step="1" value="5">
+          </label>
+          <button type="submit" class="btn btn-primary" id="ask-btn">Ask</button>
+        </div>
+      </form>
+      <div id="ask-error" class="error hidden"></div>
+
+      <div id="ask-loading" class="loading hidden">
+        <div class="spinner" aria-hidden="true"></div>
+        <p>Generating answer… (10–60 s on CPU)</p>
+      </div>
+
+      <article id="answer-container" class="answer hidden">
+        <div class="answer-header">
+          <h3>Answer</h3>
+          <div class="answer-meta">
+            <span class="meta-pill" id="answer-tokens"></span>
+            <span class="meta-pill" id="answer-citations"></span>
+          </div>
+        </div>
+        <div class="answer-text" id="answer-text"></div>
+
+        <details class="citations">
+          <summary>Cited chunks</summary>
+          <ol id="citation-list" class="citation-list"></ol>
+        </details>
+      </article>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <span>FastAPI · pgvector · Ollama · LangChain</span>
+    <span>·</span>
+    <a href="/docs" target="_blank" rel="noopener">API docs</a>
+  </footer>
+
+  <script src="app.js"></script>
+</body>
+</html>

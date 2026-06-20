@@ -1,0 +1,46 @@
+# Maven
+target/
+*.class
+*.jar
+*.war
+*.ear
+*.zip
+*.tar.gz
+*.rar
+
+__pycache__/
+
+# Spring Boot
+*.log
+logs/
+
+# Environment
+.env
+
+# IDE
+.idea/
+*.iml
+*.iws
+*.ipr
+.vscode/
+*.code-workspace
+.project
+.classpath
+.settings/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Docker
+.docker/
+
+# Cloud SQL Auth Proxy (binario descargado, no versionar)
+cloud-sql-proxy
+
+# Other
+
+ClaudeThinking/
+
+FantasyLab/
+venv/

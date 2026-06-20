@@ -1,0 +1,684 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# Advanced Orchestration Platform — Docker Compose
+#
+# Startup order mirrors start.sh:
+#   postgres → config-server → naming-server → auth → workflow → compile
+#   → execution → admin → audit → tools → api-gateway
+#
+# All frontend traffic goes through api-gateway at :8080.
+# The Vite dev proxy already routes /workflow-service, /compile-service,
+# /execution-service → http://localhost:8080.
+#
+# Images are built with: mvn spring-boot:build-image (inside each service dir)
+# Credentials and ports are loaded from .env — copy .env.example to get started.
+#
+# NOTE: config-server and naming-server use the Paketo "tiny" run image which
+# has no shell or wget, so healthchecks are disabled for those two services.
+# Dependent services use condition: service_started and restart: on-failure.
+# ─────────────────────────────────────────────────────────────────────────────
+
+networks:
+  platform:
+    driver: bridge
+
+volumes:
+  grafana-data:
+  loki-data:
+  tempo-data:
+
+services:
+
+  # ══════════════════════════════════════════════════════════════════════════
+  # DATABASE → Cloud SQL (synapse-instance, IP privada 10.60.0.3)
+  # La base vive en Cloud SQL; NO hay contenedor Postgres local.
+  # Conexión vía DB_HOST / DB_PORT / DB_USER / DB_PASSWORD del .env.
+  # ══════════════════════════════════════════════════════════════════════════
+
+  # ══════════════════════════════════════════════════════════════════════════
+  # SPRING CLOUD CONFIG SERVER
+  # ══════════════════════════════════════════════════════════════════════════
+  spring-cloud-config-server:
+    image: ${REGISTRY:-flabs}/spring-cloud-config-server:${TAG:-0.0.1-SNAPSHOT}
+    env_file:
+      - ./infra/observability.env
+    container_name: platform-config-server
+    networks: [ platform ]
+    ports:
+      - "${PORT_CONFIG_SERVER}:8888"
+    volumes:
+      - ./git-local-config-repo:/config-repo:ro
+    environment:
+      SPRING_PROFILES_ACTIVE: native
+      SPRING_CLOUD_CONFIG_SERVER_NATIVE_SEARCH_LOCATIONS: file:///config-repo
+    healthcheck:
+      disable: true
+
+  # ══════════════════════════════════════════════════════════════════════════
+  # EUREKA NAMING SERVER
+  # ══════════════════════════════════════════════════════════════════════════
+  naming-server:
+    image: ${REGISTRY:-flabs}/naming-server:${TAG:-0.0.1-SNAPSHOT}
+    env_file:
+      - ./infra/observability.env
+    container_name: platform-naming-server
+    networks: [ platform ]
+    ports:
+      - "${PORT_NAMING_SERVER}:8761"
+    healthcheck:
+      disable: true
+
+  # ══════════════════════════════════════════════════════════════════════════
+  # AUTH SERVICE  (port 8600)
+  # ══════════════════════════════════════════════════════════════════════════
+  auth-service:
+    image: ${REGISTRY:-flabs}/auth-service:${TAG:-0.0.1-SNAPSHOT}
+    env_file:
+      - ./infra/observability.env
+    container_name: platform-auth-service
+    networks: [ platform ]
+    restart: on-failure
+    mem_limit: 768m
+    ports:
+      - "${PORT_AUTH_SERVICE}:8600"
+    depends_on:
+      spring-cloud-config-server:
+        condition: service_started
+      naming-server:
+        condition: service_started
+    environment:
+      SERVER_PORT: "8600"
+      CONFIG_SERVER_URI: ${CONFIG_SERVER_URL}
+      EUREKA_CLIENT_SERVICEURL_DEFAULTZONE: ${EUREKA_URL}
+      DB_HOST: ${DB_HOST}
+      DB_PORT: ${DB_PORT}
+      DB_NAME: ${AUTH_DB_NAME}
+      DB_USER: ${DB_USER}
+      DB_PASSWORD: ${DB_PASSWORD}
+      JWT_SECRET: ${JWT_SECRET}
+      SPRING_DATASOURCE_URL: "jdbc:postgresql://${DB_HOST}:${DB_PORT}/${AUTH_DB_NAME}"
+      SPRING_DATASOURCE_DRIVER_CLASS_NAME: org.postgresql.Driver
+      SPRING_DATASOURCE_USERNAME: ${DB_USER}
+      SPRING_DATASOURCE_PASSWORD: ${DB_PASSWORD}
+      SPRING_JPA_DATABASE_PLATFORM: org.hibernate.dialect.PostgreSQLDialect
+      SPRING_JPA_HIBERNATE_DDL_AUTO: none
+      BPL_JVM_THREAD_COUNT: "50"
+      JAVA_TOOL_OPTIONS: "-XX:ReservedCodeCacheSize=64m -XX:MaxMetaspaceSize=128m -XX:MaxDirectMemorySize=32m"
+
+  # ══════════════════════════════════════════════════════════════════════════
+  # WORKFLOW SERVICE  (port 8200 — PostgreSQL: workflow_db)
+  # ══════════════════════════════════════════════════════════════════════════
+  workflow-service:
+    image: ${REGISTRY:-flabs}/workflow-service:${TAG:-0.0.1-SNAPSHOT}
+    env_file:
+      - ./infra/observability.env
+    container_name: platform-workflow-service
+    networks: [ platform ]
+    restart: on-failure
+    mem_limit: 768m
+    ports:
+      - "${PORT_WORKFLOW_SERVICE}:8200"
+    depends_on:
+      spring-cloud-config-server:
+        condition: service_started
+      naming-server:
+        condition: service_started
+      ai-firewall:
+        condition: service_started
+    environment:
+      CONFIG_SERVER_URI: ${CONFIG_SERVER_URL}
+      EUREKA_CLIENT_SERVICEURL_DEFAULTZONE: ${EUREKA_URL}
+      DB_HOST: ${DB_HOST}
+      DB_PORT: ${DB_PORT}
+      DB_NAME: ${WORKFLOW_DB_NAME}
+      DB_USER: ${DB_USER}
+      DB_PASSWORD: ${DB_PASSWORD}
+      AI_FIREWALL_URL: ${AI_FIREWALL_URL:-http://ai-firewall:8415}
+      BPL_JVM_THREAD_COUNT: "50"
+      JAVA_TOOL_OPTIONS: "-XX:ReservedCodeCacheSize=64m -XX:MaxMetaspaceSize=128m -XX:MaxDirectMemorySize=32m"
+
+  # ══════════════════════════════════════════════════════════════════════════
+  # COMPILE SERVICE  (port 8700)
+  # ══════════════════════════════════════════════════════════════════════════
+  compile-service:
+    image: ${REGISTRY:-flabs}/compile-service:${TAG:-0.0.1-SNAPSHOT}
+    env_file:
+      - ./infra/observability.env
+    container_name: platform-compile-service
+    networks: [ platform ]
+    restart: on-failure
+    ports:
+      - "${PORT_COMPILE_SERVICE}:8700"
+    depends_on:
+      spring-cloud-config-server:
+        condition: service_started
+      naming-server:
+        condition: service_started
+      workflow-service:
+        condition: service_started
+    environment:
+      CONFIG_SERVER_URI: ${CONFIG_SERVER_URL}
+      EUREKA_CLIENT_SERVICEURL_DEFAULTZONE: ${EUREKA_URL}
+      DB_HOST: ${DB_HOST}
+      DB_PORT: ${DB_PORT}
+      DB_NAME: ${VAULT_DB_NAME}
+      DB_USER: ${DB_USER}
+      DB_PASSWORD: ${DB_PASSWORD}
+      VAULT_MASTER_KEY: ${VAULT_MASTER_KEY}
+      COMPILE_AI_DEFAULT_MODEL: ${COMPILE_AI_DEFAULT_MODEL:-gemini-2.5-flash}
+    command: [ "--workflow-service.url=http://workflow-service:8200" ]
+
+  # ══════════════════════════════════════════════════════════════════════════
+  # EXECUTION SERVICE  (port 8300 — PostgreSQL: execution_db)
+  # ══════════════════════════════════════════════════════════════════════════
+  execution-service:
+    image: ${REGISTRY:-flabs}/execution-service:${TAG:-0.0.1-SNAPSHOT}
+    env_file:
+      - ./infra/observability.env
+    container_name: platform-execution-service
+    networks: [ platform ]
+    restart: on-failure
+    mem_limit: 1024m
+    ports:
+      - "${PORT_EXECUTION_SERVICE}:8300"
+    depends_on:
+      spring-cloud-config-server:
+        condition: service_started
+      naming-server:
+        condition: service_started
+      compile-service:
+        condition: service_started
+      sandbox-lifecicle-service:
+        condition: service_started
+      ai-firewall:
+        condition: service_started
+    environment:
+      CONFIG_SERVER_URI: ${CONFIG_SERVER_URL}
+      EUREKA_CLIENT_SERVICEURL_DEFAULTZONE: ${EUREKA_URL}
+      DB_HOST: ${DB_HOST}
+      DB_PORT: ${DB_PORT}
+      DB_NAME: ${EXECUTION_DB_NAME}
+      DB_USER: ${DB_USER}
+      DB_PASSWORD: ${DB_PASSWORD}
+      GOOGLE_API_KEY: ${GOOGLE_API_KEY}
+      EXECUTION_DEFAULT_USER_ID: ${EXECUTION_DEFAULT_USER_ID:-anonymous-user}
+      EXECUTION_SESSION_ID_PREFIX: ${EXECUTION_SESSION_ID_PREFIX:-session}
+      EXECUTION_AI_DEFAULT_MODEL: ${EXECUTION_AI_DEFAULT_MODEL:-gemini-2.5-flash}
+      EXECUTION_AI_REQUIRE_API_KEY: ${EXECUTION_AI_REQUIRE_API_KEY:-true}
+      EXECUTION_WORKFLOW_OUTPUT_KEY: ${EXECUTION_WORKFLOW_OUTPUT_KEY:-workflow.output}
+      EXECUTION_WORKFLOW_DEFAULT_OUTPUT: ${EXECUTION_WORKFLOW_DEFAULT_OUTPUT:-}
+      EXECUTION_WORKFLOW_FORCE_ROUTE_ENABLED: ${EXECUTION_WORKFLOW_FORCE_ROUTE_ENABLED:-false}
+      EXECUTION_WORKFLOW_FORCE_ROUTE_KEY: ${EXECUTION_WORKFLOW_FORCE_ROUTE_KEY:-_force_route}
+      EXECUTION_WORKFLOW_FORCE_ROUTE_VALUE: ${EXECUTION_WORKFLOW_FORCE_ROUTE_VALUE:-true}
+      SANDBOX_LIFECICLE_SERVICE_URL: ${SANDBOX_LIFECICLE_SERVICE_URL:-http://sandbox-lifecicle-service:8405}
+      AI_FIREWALL_URL: ${AI_FIREWALL_URL:-http://ai-firewall:8415}
+      GITLAB_PERSONAL_ACCESS_TOKEN: ${GITLAB_PERSONAL_ACCESS_TOKEN:-}
+      MICROSOFT_GRAPH_ACCESS_TOKEN: ${MICROSOFT_GRAPH_ACCESS_TOKEN:-}
+      MICROSOFT_GRAPH_USER_ID: ${MICROSOFT_GRAPH_USER_ID:-}
+      # RAG node executor → rag-service (internal, not via gateway). The shared
+      # token lets rag-service accept this internal call when origin enforcement
+      # is enabled; it must match rag-service's GATEWAY_SHARED_TOKEN.
+      RAG_SERVICE_URL: ${RAG_SERVICE_URL:-http://rag-service:8410}
+      GATEWAY_SHARED_TOKEN: ${GATEWAY_SHARED_TOKEN:-}
+      # Public base URL for the observability deep-links shown in the admin
+      # telemetry screen. Defaults to localhost for dev; the VM .env overrides
+      # this to the nginx-proxied Grafana sub-path (e.g. http://<vm>/grafana).
+      OBSERVABILITY_GRAFANA_BASE_URL: ${OBSERVABILITY_GRAFANA_BASE_URL:-http://localhost:3000}
+      BPL_JVM_THREAD_COUNT: "50"
+      JAVA_TOOL_OPTIONS: "-Djava.net.preferIPv4Stack=true -XX:ReservedCodeCacheSize=64m -XX:MaxMetaspaceSize=192m -XX:MaxDirectMemorySize=32m"
+    command: [ "--compile-service.url=http://compile-service:8700", "--sandbox-lifecicle-service.url=http://sandbox-lifecicle-service:8405" ]
+
+  # ══════════════════════════════════════════════════════════════════════════
+  # ADMIN SERVICE  (port 8100 — PostgreSQL: admin_db)
+  # ══════════════════════════════════════════════════════════════════════════
+  admin-service:
+    image: ${REGISTRY:-flabs}/admin-service:${TAG:-0.0.1-SNAPSHOT}
+    env_file:
+      - ./infra/observability.env
+    container_name: platform-admin-service
+    networks: [ platform ]
+    restart: on-failure
+    ports:
+      - "${PORT_ADMIN_SERVICE}:8100"
+    depends_on:
+      spring-cloud-config-server:
+        condition: service_started
+    environment:
+      CONFIG_SERVER_URI: ${CONFIG_SERVER_URL}
+      EUREKA_CLIENT_SERVICEURL_DEFAULTZONE: ${EUREKA_URL}
+      DB_HOST: ${DB_HOST}
+      DB_PORT: ${DB_PORT}
+      DB_NAME: ${ADMIN_DB_NAME}
+      DB_USER: ${DB_USER}
+      DB_PASSWORD: ${DB_PASSWORD}
+
+  # ══════════════════════════════════════════════════════════════════════════
+  # AUDIT SERVICE  (port 8500 — PostgreSQL: audit_db)
+  # ══════════════════════════════════════════════════════════════════════════
+  audit-service:
+    image: ${REGISTRY:-flabs}/audit-service:${TAG:-0.0.1-SNAPSHOT}
+    env_file:
+      - ./infra/observability.env
+    container_name: platform-audit-service
+    networks: [ platform ]
+    restart: on-failure
+    ports:
+      - "${PORT_AUDIT_SERVICE}:8500"
+    depends_on:
+      spring-cloud-config-server:
+        condition: service_started
+      naming-server:
+        condition: service_started
+    environment:
+      SERVER_PORT: "8500"
+      CONFIG_SERVER_URI: ${CONFIG_SERVER_URL}
+      EUREKA_CLIENT_SERVICEURL_DEFAULTZONE: ${EUREKA_URL}
+      DB_HOST: ${DB_HOST}
+      DB_PORT: ${DB_PORT}
+      DB_NAME: ${AUDIT_DB_NAME}
+      DB_USER: ${DB_USER}
+      DB_PASSWORD: ${DB_PASSWORD}
+      SPRING_DATASOURCE_URL: "jdbc:postgresql://${DB_HOST}:${DB_PORT}/${AUDIT_DB_NAME}"
+      SPRING_DATASOURCE_DRIVER_CLASS_NAME: org.postgresql.Driver
+      SPRING_DATASOURCE_USERNAME: ${DB_USER}
+      SPRING_DATASOURCE_PASSWORD: ${DB_PASSWORD}
+      SPRING_JPA_DATABASE_PLATFORM: org.hibernate.dialect.PostgreSQLDialect
+      SPRING_JPA_HIBERNATE_DDL_AUTO: update
+
+  # ══════════════════════════════════════════════════════════════════════════
+  # TOOLS EXECUTION SERVICE  (port 8400 — PostgreSQL: tools_db)
+  # ══════════════════════════════════════════════════════════════════════════
+  tools-execution-service:
+    image: ${REGISTRY:-flabs}/tools-execution-service:${TAG:-0.0.1-SNAPSHOT}
+    env_file:
+      - ./infra/observability.env
+    container_name: platform-tools-service
+    networks: [ platform ]
+    restart: on-failure
+    ports:
+      - "${PORT_TOOLS_SERVICE}:8400"
+    depends_on:
+      spring-cloud-config-server:
+        condition: service_started
+      naming-server:
+        condition: service_started
+    environment:
+      SERVER_PORT: "8400"
+      CONFIG_SERVER_URI: ${CONFIG_SERVER_URL}
+      EUREKA_CLIENT_SERVICEURL_DEFAULTZONE: ${EUREKA_URL}
+      DB_HOST: ${DB_HOST}
+      DB_PORT: ${DB_PORT}
+      DB_NAME: ${TOOLS_DB_NAME}
+      DB_USER: ${DB_USER}
+      DB_PASSWORD: ${DB_PASSWORD}
+      SPRING_DATASOURCE_URL: "jdbc:postgresql://${DB_HOST}:${DB_PORT}/${TOOLS_DB_NAME}"
+      SPRING_DATASOURCE_DRIVER_CLASS_NAME: org.postgresql.Driver
+      SPRING_DATASOURCE_USERNAME: ${DB_USER}
+      SPRING_DATASOURCE_PASSWORD: ${DB_PASSWORD}
+      SPRING_JPA_DATABASE_PLATFORM: org.hibernate.dialect.PostgreSQLDialect
+      SPRING_JPA_HIBERNATE_DDL_AUTO: update
+      MICROSOFT_GRAPH_ACCESS_TOKEN: ${MICROSOFT_GRAPH_ACCESS_TOKEN}
+      MICROSOFT_GRAPH_USER_ID: ${MICROSOFT_GRAPH_USER_ID}
+
+  # ══════════════════════════════════════════════════════════════════════════
+  # SANDBOX LIFECICLE SERVICE  (port 8405)
+  # ══════════════════════════════════════════════════════════════════════════
+  sandbox-lifecicle-service:
+    image: ${REGISTRY:-flabs}/sandbox-lifecicle-service:${TAG:-0.0.1-SNAPSHOT}
+    build:
+      context: .
+      dockerfile: sandbox-lifecicle-service/Dockerfile
+    container_name: platform-sandbox-lifecicle-service
+    networks: [ platform ]
+    restart: on-failure
+    ports:
+      - "${PORT_SANDBOX_LIFECICLE_SERVICE:-8405}:8405"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    depends_on:
+      naming-server:
+        condition: service_started
+    environment:
+      EUREKA_URL: ${EUREKA_URL}
+      EUREKA_APP_NAME: sandbox-lifecicle-service
+      EUREKA_INSTANCE_HOSTNAME: sandbox-lifecicle-service
+      SERVICE_PORT: "8405"
+
+  # ══════════════════════════════════════════════════════════════════════════
+  # RAG SERVICE  (port 8410)
+  # ══════════════════════════════════════════════════════════════════════════
+  rag-service:
+    image: ${REGISTRY:-flabs}/rag-service:${TAG:-0.0.1-SNAPSHOT}
+    build:
+      context: ./rag-service
+      dockerfile: Dockerfile
+    container_name: platform-rag-service
+    networks: [ platform ]
+    restart: on-failure
+    # No host port publish: rag-service is reachable only on the internal
+    # `platform` network, exclusively via the api-gateway (/rag-service/**).
+    # This prevents bypassing the gateway's JWT verification + X-User-*
+    # identity-header injection. Reach it from the host through
+    # http://localhost:${PORT_API_GATEWAY}/rag-service/...
+    expose:
+      - "8410"
+    depends_on:
+      naming-server:
+        condition: service_started
+    environment:
+      EUREKA_URL: ${EUREKA_URL}
+      EUREKA_APP_NAME: rag-service
+      EUREKA_INSTANCE_HOSTNAME: rag-service
+      SERVICE_PORT: "8410"
+      # Shared secret proving a request came through the gateway. Must match
+      # the value injected by api-gateway. Blank = enforcement disabled.
+      GATEWAY_SHARED_TOKEN: ${GATEWAY_SHARED_TOKEN:-}
+      # Storage: MongoDB Atlas Vector Search (cloud). Connection string and DB
+      # user come from root .env locally; in VM/Cloud Run deployments MONGODB_URI
+      # is injected from Secret Manager (see scripts/fetch-secrets.sh).
+      STORAGE_BACKEND: mongodb
+      MONGODB_URI: ${MONGODB_URI}
+      MONGODB_DATABASE: ${MONGODB_DATABASE:-rag_db_vertex}
+      MONGODB_VECTOR_INDEX: ${MONGODB_VECTOR_INDEX:-chunks_vector_idx}
+      # Embeddings: Vertex AI (text-multilingual-embedding-002, 768-dim).
+      # Explicit provider/dim values needed because config.py defaults to
+      # Ollama if EMBEDDING_PROVIDER is unset.
+      EMBEDDING_PROVIDER: vertex
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-text-multilingual-embedding-002}
+      EMBEDDING_DIMENSIONS: "768"
+      EMBEDDING_BATCH_SIZE: "100"
+      # LLM: Vertex Gemini 2.5 Flash. Only used by the reranker — /v1/ask is
+      # not mounted on this deployment (agent owns generation).
+      LLM_PROVIDER: vertex
+      LLM_MODEL: ${LLM_MODEL:-gemini-2.5-flash}
+      # Hybrid retrieval ON; reranker OFF for the first run (turn on once the
+      # baseline is verified). Both knobs flip via root .env without rebuild.
+      HYBRID_ENABLED: ${HYBRID_ENABLED:-true}
+      RERANK_ENABLED: ${RERANK_ENABLED:-false}
+      RERANK_PROVIDER: ${RERANK_PROVIDER:-vertex}
+      # GCP project + region for Vertex calls.
+      # - Local dev: ADC bind-mounted below from host's ~/.config/gcloud.
+      # - VM:        ADC from the VM's attached service account (volume drops).
+      # - Cloud Run: Workload Identity (volume drops + this section becomes
+      #              env-only via --set-env-vars / --set-secrets at deploy time).
+      GOOGLE_CLOUD_PROJECT: ${GOOGLE_CLOUD_PROJECT}
+      VERTEX_LOCATION: ${VERTEX_LOCATION:-us-central1}
+    volumes:
+      # Bind-mount the host's gcloud Application Default Credentials so the
+      # Vertex SDK inside the container picks them up automatically. Read-only.
+      # Remove this block for VM/Cloud Run deployments — those use attached SA
+      # / Workload Identity instead.
+      - ${HOME}/.config/gcloud:/root/.config/gcloud:ro
+
+  # ══════════════════════════════════════════════════════════════════════════
+  # AI FIREWALL  (port 8415)
+  # ══════════════════════════════════════════════════════════════════════════
+  ai-firewall:
+    image: ${REGISTRY:-flabs}/ai-firewall:${TAG:-0.0.1-SNAPSHOT}
+    env_file:
+      - ./infra/observability.env
+    container_name: platform-ai-firewall
+    networks: [ platform ]
+    restart: on-failure
+    ports:
+      - "${PORT_AI_FIREWALL:-8415}:8415"
+    depends_on:
+      spring-cloud-config-server:
+        condition: service_started
+      naming-server:
+        condition: service_started
+    environment:
+      SERVER_PORT: "8415"
+      CONFIG_SERVER_URI: ${CONFIG_SERVER_URL}
+      EUREKA_CLIENT_SERVICEURL_DEFAULTZONE: ${EUREKA_URL}
+
+  # ══════════════════════════════════════════════════════════════════════════
+  # AUTHORIZATION SERVICE  (port 8800)
+  # ══════════════════════════════════════════════════════════════════════════
+  authorization-service:
+    image: ${REGISTRY:-flabs}/authorization-service:${TAG:-0.0.1-SNAPSHOT}
+    env_file:
+      - ./infra/observability.env
+    container_name: platform-authorization-service
+    networks: [ platform ]
+    restart: on-failure
+    ports:
+      - "${PORT_AUTHORIZATION_SERVICE}:8800"
+    depends_on:
+      spring-cloud-config-server:
+        condition: service_started
+      naming-server:
+        condition: service_started
+    environment:
+      CONFIG_SERVER_URI: ${CONFIG_SERVER_URL}
+      EUREKA_CLIENT_SERVICEURL_DEFAULTZONE: ${EUREKA_URL}
+
+  # ══════════════════════════════════════════════════════════════════════════
+  # VAULT SERVICE  (port 8900)
+  # ══════════════════════════════════════════════════════════════════════════
+  vault-service:
+    image: ${REGISTRY:-flabs}/vault-service:${TAG:-0.0.1-SNAPSHOT}
+    env_file:
+      - ./infra/observability.env
+    container_name: platform-vault-service
+    networks: [ platform ]
+    restart: on-failure
+    ports:
+      - "${PORT_VAULT_SERVICE}:8900"
+    depends_on:
+      spring-cloud-config-server:
+        condition: service_started
+      naming-server:
+        condition: service_started
+    environment:
+      CONFIG_SERVER_URI: ${CONFIG_SERVER_URL}
+      EUREKA_CLIENT_SERVICEURL_DEFAULTZONE: ${EUREKA_URL}
+      DB_HOST: ${DB_HOST}
+      DB_PORT: ${DB_PORT}
+      DB_NAME: ${VAULT_DB_NAME}
+      DB_USER: ${DB_USER}
+      DB_PASSWORD: ${DB_PASSWORD}
+      VAULT_MASTER_KEY: ${VAULT_MASTER_KEY}
+      SPRING_DATASOURCE_URL: "jdbc:postgresql://${DB_HOST}:${DB_PORT}/${VAULT_DB_NAME}"
+      SPRING_DATASOURCE_DRIVER_CLASS_NAME: org.postgresql.Driver
+      SPRING_DATASOURCE_USERNAME: ${DB_USER}
+      SPRING_DATASOURCE_PASSWORD: ${DB_PASSWORD}
+      SPRING_JPA_DATABASE_PLATFORM: org.hibernate.dialect.PostgreSQLDialect
+      SPRING_JPA_HIBERNATE_DDL_AUTO: update
+
+  # ══════════════════════════════════════════════════════════════════════════
+  # MCP REGISTRY SERVICE  (port 8950)
+  # ══════════════════════════════════════════════════════════════════════════
+  mcp-registry-service:
+    image: ${REGISTRY:-flabs}/mcp-registry-service:${TAG:-0.0.1-SNAPSHOT}
+    env_file:
+      - ./infra/observability.env
+    container_name: platform-mcp-registry-service
+    networks: [ platform ]
+    restart: on-failure
+    mem_limit: 1g
+    ports:
+      - "${PORT_MCP_REGISTRY_SERVICE}:8950"
+    depends_on:
+      spring-cloud-config-server:
+        condition: service_started
+      naming-server:
+        condition: service_started
+    environment:
+      CONFIG_SERVER_URI: ${CONFIG_SERVER_URL}
+      EUREKA_CLIENT_SERVICEURL_DEFAULTZONE: ${EUREKA_URL}
+      DB_HOST: ${DB_HOST}
+      DB_PORT: ${DB_PORT}
+      DB_NAME: ${MCP_REGISTRY_DB_NAME}
+      DB_USER: ${DB_USER}
+      DB_PASSWORD: ${DB_PASSWORD}
+      SPRING_DATASOURCE_URL: "jdbc:postgresql://${DB_HOST}:${DB_PORT}/${MCP_REGISTRY_DB_NAME}"
+      SPRING_DATASOURCE_DRIVER_CLASS_NAME: org.postgresql.Driver
+      SPRING_DATASOURCE_USERNAME: ${DB_USER}
+      SPRING_DATASOURCE_PASSWORD: ${DB_PASSWORD}
+      SPRING_JPA_DATABASE_PLATFORM: org.hibernate.dialect.PostgreSQLDialect
+      SPRING_JPA_HIBERNATE_DDL_AUTO: update
+      APP_MCP_SEED_GITLAB_ENABLED: ${APP_MCP_SEED_GITLAB_ENABLED:-true}
+      APP_MCP_SEED_GITLAB_URL: ${APP_MCP_SEED_GITLAB_URL:-http://gitlab-mcp:3001/mcp}
+      APP_MCP_SEED_GITLAB_TRANSPORT: ${APP_MCP_SEED_GITLAB_TRANSPORT:-STREAMABLE_HTTP}
+      APP_MCP_SEED_MICROSOFT_GRAPH_ENABLED: ${APP_MCP_SEED_MICROSOFT_GRAPH_ENABLED:-false}
+      APP_MCP_SEED_MICROSOFT_GRAPH_URL: ${APP_MCP_SEED_MICROSOFT_GRAPH_URL:-https://mcp.svc.cloud.microsoft/enterprise}
+      APP_MCP_SEED_MICROSOFT_GRAPH_TRANSPORT: ${APP_MCP_SEED_MICROSOFT_GRAPH_TRANSPORT:-STREAMABLE_HTTP}
+      APP_MCP_SEED_MICROSOFT_GRAPH_AUTH_HEADER_NAME: ${APP_MCP_SEED_MICROSOFT_GRAPH_AUTH_HEADER_NAME:-Authorization}
+      APP_MCP_SEED_MICROSOFT_GRAPH_AUTH_SECRET_KEY: ${APP_MCP_SEED_MICROSOFT_GRAPH_AUTH_SECRET_KEY:-}
+      BPL_JVM_THREAD_COUNT: "35"
+      JAVA_TOOL_OPTIONS: "-XX:ReservedCodeCacheSize=96m -XX:MaxMetaspaceSize=256m -XX:MaxDirectMemorySize=64m"
+
+  # ══════════════════════════════════════════════════════════════════════════
+  # API GATEWAY  (port 8080)
+  # Routes: /workflow-service/** → lb://workflow-service  (:8200)
+  #         /compile-service/**  → lb://compile-service   (:8700)
+  #         /execution-service/**→ lb://execution-service (:8300)
+  #         /audit-service/**    → lb://audit-service     (:8500)
+  #         /tools-execution-service/** → lb://tools-execution-service (:8400)
+  #         /mcp-registry-service/** → lb://mcp-registry-service (:8950)
+  # ══════════════════════════════════════════════════════════════════════════
+  api-gateway:
+    image: ${REGISTRY:-flabs}/api-gateway:${TAG:-0.0.1-SNAPSHOT}
+    env_file:
+      - ./infra/observability.env
+    container_name: platform-api-gateway
+    networks: [ platform ]
+    restart: on-failure
+    mem_limit: 768m
+    ports:
+      - "${PORT_API_GATEWAY}:8080"
+    depends_on:
+      naming-server:
+        condition: service_started
+    environment:
+      EUREKA_CLIENT_SERVICEURL_DEFAULTZONE: ${EUREKA_URL}
+      JWT_SECRET: ${JWT_SECRET}
+      # Injected as X-Internal-Gateway-Token on the /rag-service route so
+      # rag-service can confirm requests transited the gateway. Must match
+      # rag-service's GATEWAY_SHARED_TOKEN. Blank = enforcement disabled.
+      GATEWAY_SHARED_TOKEN: ${GATEWAY_SHARED_TOKEN:-}
+      BPL_JVM_THREAD_COUNT: "50"
+      JAVA_TOOL_OPTIONS: "-XX:MaxDirectMemorySize=128m"
+
+  # ══════════════════════════════════════════════════════════════════════════
+  # GITLAB MCP SERVER  (port 3001)
+  # Wraps @modelcontextprotocol/server-gitlab as StreamableHTTP via supergateway.
+  # MCP endpoint (desde la red interna): http://gitlab-mcp:3001/mcp
+  # ══════════════════════════════════════════════════════════════════════════
+  gitlab-mcp:
+    image: ${REGISTRY:-flabs}/gitlab-mcp:${TAG:-0.0.1-SNAPSHOT}
+    build:
+      context: ./gitlab-mcp
+    container_name: platform-gitlab-mcp
+    networks: [ platform ]
+    restart: on-failure
+    mem_limit: 768m
+    ports:
+      - "${PORT_GITLAB_MCP:-3001}:3001"
+    environment:
+      GITLAB_PERSONAL_ACCESS_TOKEN: ${GITLAB_PERSONAL_ACCESS_TOKEN}
+      GITLAB_API_URL: ${GITLAB_API_URL:-https://gitlab.com/api/v4}
+
+  # ══════════════════════════════════════════════════════════════════════════
+  # OBSERVABILITY STACK
+  # Prometheus → scrape metrics   :9090
+  # Grafana    → dashboards       :3000  (admin/admin por defecto)
+  # Alertmanager → routing alerts :9093
+  # Loki       → log aggregation  :3100
+  # Promtail   → log collector    (no port)
+  # Tempo      → distributed traces (OTLP HTTP :4318 / gRPC :4317)
+  # ══════════════════════════════════════════════════════════════════════════
+
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: platform-prometheus
+    networks: [ platform ]
+    restart: on-failure
+    ports:
+      - "${PORT_PROMETHEUS:-9090}:9090"
+    volumes:
+      - ./infra/prometheus:/etc/prometheus:ro
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--storage.tsdb.retention.time=7d'
+      - '--web.enable-lifecycle'
+
+  grafana:
+    image: grafana/grafana:latest
+    container_name: platform-grafana
+    networks: [ platform ]
+    restart: on-failure
+    ports:
+      - "${PORT_GRAFANA:-3000}:3000"
+    volumes:
+      - ./infra/grafana/provisioning:/etc/grafana/provisioning:ro
+      - grafana-data:/var/lib/grafana
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-admin}
+      GF_SECURITY_ALLOW_EMBEDDING: "true"
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_PATHS_PROVISIONING: /etc/grafana/provisioning
+      # When served behind nginx at a sub-path (prod VM), Grafana must know its
+      # external root URL and serve assets/redirects from that sub-path.
+      GF_SERVER_ROOT_URL: ${OBSERVABILITY_GRAFANA_BASE_URL:-http://localhost:3000}/
+      GF_SERVER_SERVE_FROM_SUB_PATH: "${GRAFANA_SERVE_FROM_SUBPATH:-false}"
+    depends_on:
+      - prometheus
+      - loki
+      - tempo
+
+  alertmanager:
+    image: prom/alertmanager:latest
+    container_name: platform-alertmanager
+    networks: [ platform ]
+    restart: on-failure
+    ports:
+      - "${PORT_ALERTMANAGER:-9093}:9093"
+    volumes:
+      - ./infra/alertmanager:/etc/alertmanager:ro
+    command:
+      - '--config.file=/etc/alertmanager/alertmanager.yml'
+      - '--storage.path=/alertmanager'
+
+  loki:
+    image: grafana/loki:latest
+    container_name: platform-loki
+    networks: [ platform ]
+    restart: on-failure
+    ports:
+      - "${PORT_LOKI:-3100}:3100"
+    volumes:
+      - ./infra/loki/loki.yml:/etc/loki/loki.yml:ro
+      - loki-data:/loki
+    command: -config.file=/etc/loki/loki.yml
+
+  promtail:
+    image: grafana/promtail:latest
+    container_name: platform-promtail
+    networks: [ platform ]
+    restart: on-failure
+    volumes:
+      - ./infra/promtail/promtail.yml:/etc/promtail/promtail.yml:ro
+      - /var/lib/docker/containers:/var/lib/docker/containers:ro
+      - /var/run/docker.sock:/var/run/docker.sock
+    command: -config.file=/etc/promtail/promtail.yml
+    depends_on:
+      - loki
+
+  tempo:
+    image: grafana/tempo:latest
+    container_name: platform-tempo
+    networks: [ platform ]
+    restart: on-failure
+    ports:
+      - "${PORT_TEMPO:-3200}:3200"
+      - "4317:4317"
+      - "4318:4318"
+    volumes:
+      - ./infra/tempo/tempo.yml:/etc/tempo/tempo.yml:ro
+      - tempo-data:/var/tempo
+    user: root
+    command: -config.file=/etc/tempo/tempo.yml

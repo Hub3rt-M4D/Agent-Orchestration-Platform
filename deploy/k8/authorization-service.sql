@@ -1,0 +1,6 @@
+-- Schema: authorization_db  (authorization-service)
+-- \c authorization_db
+--
+-- authorization-service en la rama actual es un PDP en memoria (route policies
+-- evaluadas en runtime) y no expone entidades JPA. La DB existe como placeholder
+-- para persistencia futura de policies / decisiones.

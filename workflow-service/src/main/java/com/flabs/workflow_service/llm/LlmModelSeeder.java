@@ -1,0 +1,20 @@
+package com.flabs.workflow_service.llm;
+
+import org.springframework.boot.ApplicationArguments;
+import org.springframework.boot.ApplicationRunner;
+import org.springframework.stereotype.Component;
+
+@Component
+public class LlmModelSeeder implements ApplicationRunner {
+
+    private final LlmModelService service;
+
+    public LlmModelSeeder(LlmModelService service) {
+        this.service = service;
+    }
+
+    @Override
+    public void run(ApplicationArguments args) {
+        service.seedDefaults();
+    }
+}

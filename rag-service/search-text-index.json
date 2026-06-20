@@ -1,0 +1,39 @@
+{
+  "collectionName": "chunks",
+  "database": "rag_db",
+  "name": "chunks_text_idx",
+  "type": "search",
+  "definition": {
+    "mappings": {
+      "dynamic": false,
+      "fields": {
+        "content": [
+          {
+            "type": "string",
+            "analyzer": "lucene.spanish"
+          },
+          {
+            "type": "string",
+            "analyzer": "lucene.english",
+            "multi": {
+              "en": {
+                "type": "string",
+                "analyzer": "lucene.english"
+              }
+            }
+          }
+        ],
+        "scope": {
+          "type": "document",
+          "fields": {
+            "office": { "type": "token" },
+            "department": { "type": "token" },
+            "classification": { "type": "token" },
+            "has_groups": { "type": "boolean" },
+            "groups": { "type": "token" }
+          }
+        }
+      }
+    }
+  }
+}

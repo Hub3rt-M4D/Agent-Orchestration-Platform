@@ -1,0 +1,8 @@
+-- Schema: audit_db  (audit-service)
+-- \c audit_db
+--
+-- audit-service no expone entidades JPA en la rama actual (la implementación
+-- usa H2 in-memory para logging local). La DB existe en la instancia productiva
+-- como placeholder para futura persistencia de auditoría.
+--
+-- Cuando se agregue persistencia, añadir aquí el schema correspondiente.
